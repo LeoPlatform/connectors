@@ -15,6 +15,72 @@ const stream = require("stream");
 const GZIP_MIN = 5000;
 const DYNAMODB_MAX_SIZE = 400000;
 
+// Where a record came from on the source queue, so loadFromQueue can checkpoint only what was written.
+// A symbol key never reaches JSON.stringify or the DynamoDB marshaller.
+const SOURCE_POSITION = Symbol("leo-connector-entity-table.sourcePosition");
+
+// Retry budget for one buffered batch: fibonacci backoff from initialDelay up to maxDelay, giving up after
+// failAfter attempts (the first attempt counts). The defaults retry for about a minute.
+const DEFAULT_RETRY = {
+	initialDelay: 100,
+	maxDelay: 5000,
+	failAfter: 20
+};
+
+// AWS SDK v2 marked retryable errors with `err.retryable`. SDK v3 does not set that field, so errors are also
+// classified by name and HTTP status, the way the SDK's own retry strategy does.
+const RETRYABLE_ERROR_NAMES = new Set([
+	"ProvisionedThroughputExceededException",
+	"ThrottlingException",
+	"Throttling",
+	"RequestLimitExceeded",
+	"TooManyRequestsException",
+	"InternalServerError",
+	"InternalFailure",
+	"ServiceUnavailable",
+	"RequestTimeout",
+	"RequestTimeoutException",
+	"TimeoutError",
+	"ECONNRESET",
+	"ETIMEDOUT",
+	"EPIPE",
+	"EAI_AGAIN"
+]);
+
+function isRetryableError(err) {
+	if (!err || typeof err !== "object") {
+		return false;
+	}
+	if (err.retryable === true || err.$retryable) {
+		return true;
+	}
+	if (RETRYABLE_ERROR_NAMES.has(err.name) || RETRYABLE_ERROR_NAMES.has(err.code)) {
+		return true;
+	}
+	const status = (err.$metadata && err.$metadata.httpStatusCode) || err.statusCode;
+	return status === 429 || (typeof status === "number" && status >= 500);
+}
+
+function deflate(string) {
+	return zlib.deflateSync(string).toString('base64');
+}
+
+function inflate(string) {
+	return zlib.inflateSync(Buffer.from(string, 'base64')).toString();
+}
+
+function carrySourcePosition(target, from) {
+	if (target && typeof target === "object" && from && from[SOURCE_POSITION] && target[SOURCE_POSITION] !== from[SOURCE_POSITION]) {
+		Object.defineProperty(target, SOURCE_POSITION, {
+			value: from[SOURCE_POSITION],
+			configurable: true,
+			enumerable: false,
+			writable: true
+		});
+	}
+	return target;
+}
+
 function hashCode(str) {
 	if (typeof str === "number") {
 		return str;
@@ -80,10 +146,17 @@ module.exports = {
 	 * @param string
 	 * @returns {string}
 	 */
-	deflate: string => {
-		let buffer = zlib.deflateSync(string);
-		return buffer.toString('base64');
-	},
+	deflate: deflate,
+	/**
+	 * What this version supports, so a caller can refuse to run on an older connector.
+	 */
+	capabilities: Object.freeze({
+		mergeFunction: true,
+		mergeDb: true,
+		retriesThrottles: true,
+		checkpointsOnFailure: true
+	}),
+	isRetryableError: isRetryableError,
 	hash: (entity, id, count = 10) => {
 		let hash = Math.abs(hashCode(id)) % count;
 		return `${entity}-${hash}`;
@@ -93,10 +166,7 @@ module.exports = {
 	 * @param string
 	 * @returns {string}
 	 */
-	inflate: string => {
-		let buffer = Buffer.from(string, 'base64');
-		return zlib.inflateSync(buffer).toString();
-	},
+	inflate: inflate,
 	get: function(table, entity, id) {
 		if (id === undefined) {
 			id = entity;
@@ -130,47 +200,23 @@ module.exports = {
 		let self = this;
 		return ls.pipeline(
 			ls.through(async function(obj, done) {
-				let e = await objFunc(obj, self.hash);
+				let e;
+				try {
+					e = await objFunc(obj, self.hash);
+				} catch (err) {
+					return done(err);
+				}
 				if (e === undefined) {
 					return done();
 				}
 				if (!e[opts.range]) {
-					throw new Error(`${opts.range} is required`);
+					return done(new Error(`${opts.range} is required`));
 				} else if (!e[opts.hash]) {
-					throw new Error(`${opts.hash} is required`);
+					return done(new Error(`${opts.hash} is required`));
 				}
-				done(null, e);
-			}),
-			ls.through((payload, done) => {
-				// check size
-				const origPayload = payload;
-				const origPayloadStr = JSON.stringify(payload);
-				let size = Buffer.byteLength(origPayloadStr);
-
-				if (size > GZIP_MIN) {
-					let compressedObj = {
-						[opts.range]: origPayload[opts.range],
-						[opts.hash]: origPayload[opts.hash],
-						compressedData: self.deflate(origPayloadStr),
-					};
-					payload = compressedObj;
-					if (payload.compressedData.length > DYNAMODB_MAX_SIZE) {
-						const file = `files/dynamodb/${table}/${origPayload[opts.hash]}-${origPayload[opts.range] || ''}/${uuid.v1()}.json`;
-						logger.info(`DynamoDB size limit exceeded (item size is ${payload.compressedData.length}), saving to S3 instead, bucket: ${leo.configuration.s3}, file: ${file}`);	
-						let s3Object = {
-							[opts.range]: origPayload[opts.range],
-							[opts.hash]: origPayload[opts.hash],
-							_s3: {
-								bucket: leo.configuration.s3,
-								key: file,
-								origPayload: origPayloadStr,
-							},
-						};
-						return done(null, s3Object);
-					}
-				}
-
-				done(null, payload);
+				// Compression and the S3 overflow happen when the batch is written (see storedForm), after any
+				// merge, so a merge function always sees whole records.
+				done(null, carrySourcePosition(e, obj));
 			}),
 			toDynamoDB(table, opts)
 		);
@@ -215,9 +261,49 @@ module.exports = {
 			// eslint-disable-next-line no-unused-vars
 			const filter = opts.filter ? opts.filter : function (_obj) { return true; };
 			let recordsProcessed = 0;
+
+			// The last source event whose batch was fully written. Events reach the writer in read order and
+			// its batches are written one at a time, so every event up to this one is in DynamoDB (or was
+			// skipped by filter or objFunc). If the run fails, checkpointing it keeps that progress.
+			let unitsRead = 0;
+			let committed = null;
+			const loadOpts = Object.assign({}, opts, {
+				onCommit: (position) => {
+					committed = position;
+					if (typeof opts.onCommit === "function") {
+						opts.onCommit(position);
+					}
+				}
+			});
+			const checkpointCommitted = (done) => {
+				if (!committed || !(committed.units > 0)) {
+					return done();
+				}
+				logger.info(`Run failed; checkpointing ${committed.eid}, the last event written (${committed.units} of ${stats.get().units} read)`);
+				stats.checkpoint({
+					eid: committed.eid,
+					units: committed.units,
+					ended_timestamp: committed.readAt
+				}, (err) => {
+					if (err) {
+						logger.error("Could not checkpoint the events written before the failure", err);
+					}
+					done();
+				});
+			};
+
 			ls.pipe(
 				leo.read(botId, queue, readOpts),
 				stats,
+				ls.through((event, done) => {
+					unitsRead += event.units || 1;
+					event[SOURCE_POSITION] = {
+						eid: event.eid,
+						units: unitsRead,
+						readAt: Date.now()
+					};
+					done(null, event);
+				}),
 				leo.streams.through((event, done) => {
 					try {
 						const result = filter(event);
@@ -236,13 +322,17 @@ module.exports = {
 					}
 				}),	
 				ls.through((event, done) => {
-					done(null, event.payload);
+					const payload = event.payload;
+					if (payload && typeof payload === "object" && Object.isExtensible(payload)) {
+						carrySourcePosition(payload, event);
+					}
+					done(null, payload);
 				}),
-				this.load(table, entity, objFunc, opts),
+				this.load(table, entity, objFunc, loadOpts),
 				(err) => {
 					if (err) {
 						console.log("Error:", err);
-						return reject(err);
+						return checkpointCommitted(() => reject(err));
 					}
 					let statsData = stats.get();
 					stats.checkpoint((err) => {
@@ -491,10 +581,14 @@ function toDynamoDB(table, opts) {
 		merge: false
 	}, opts || {});
 
-	var records, size;
+	const retryOpts = Object.assign({}, DEFAULT_RETRY, opts.retry || {});
+	// `merge: true` deep-merges with lodash; a function replaces that. Records of the same key in one batch are
+	// always merged; with `mergeDb` (the default whenever merge is set) the stored record is read and merged too.
+	const mergeFn = typeof opts.merge === "function" ? opts.merge : merge;
+	const mergeDb = !!opts.merge && opts.mergeDb !== false;
 
-	let keysArray = [opts.hash];
-	opts.range && keysArray.push(opts.range);
+	var records;
+
 	let key = opts.range ? (obj) => {
 		return `${obj[opts.hash]}-${obj[opts.range]}`;
 	} : (obj) => {
@@ -507,7 +601,7 @@ function toDynamoDB(table, opts) {
 	if (opts.merge) {
 		assign = (self, key, obj) => {
 			if (key in self.data) {
-				self.data[key] = merge(self.data[key], obj);
+				self.data[key] = carrySourcePosition(mergeFn(self.data[key], obj), obj);
 				return true;
 			} else {
 				self.data[key] = obj;
@@ -535,17 +629,69 @@ function toDynamoDB(table, opts) {
 	}
 	reset();
 
+	// The stored form of each record: compressed when large, moved to S3 when still too large for DynamoDB.
+	// Cached per record so a retried batch writes the same bytes and reuses the same S3 key.
+	const storedForms = new WeakMap();
+	function storedForm(record) {
+		if (record.compressedData || record._s3) {
+			return record;
+		}
+		let stored = storedForms.get(record);
+		if (stored) {
+			return stored;
+		}
+		stored = record;
+		const recordStr = JSON.stringify(record);
+		if (Buffer.byteLength(recordStr) > GZIP_MIN) {
+			stored = {
+				[opts.range]: record[opts.range],
+				[opts.hash]: record[opts.hash],
+				compressedData: deflate(recordStr),
+			};
+			if (stored.compressedData.length > DYNAMODB_MAX_SIZE) {
+				const file = `files/dynamodb/${table}/${record[opts.hash]}-${record[opts.range] || ''}/${uuid.v1()}.json`;
+				logger.info(`DynamoDB size limit exceeded (item size is ${stored.compressedData.length}), saving to S3 instead, bucket: ${leo.configuration.s3}, file: ${file}`);
+				stored = {
+					[opts.range]: record[opts.range],
+					[opts.hash]: record[opts.hash],
+					_s3: {
+						bucket: leo.configuration.s3,
+						key: file,
+						origPayload: recordStr,
+					},
+				};
+			}
+		}
+		storedForms.set(record, stored);
+		return stored;
+	}
+
+	// A stored record read back for mergeDb, decoded to the whole record.
+	async function decodeStored(item) {
+		if (item.compressedData) {
+			return JSON.parse(inflate(item.compressedData));
+		} else if (item._s3) {
+			return fetchFromS3(item);
+		}
+		return item;
+	}
+
+	// The source position of the newest record in the batch being built, and what to report once it is written.
+	let pendingPosition = null;
+	let batchPosition = null;
+
 	var retry = backoff.fibonacci({
 		randomisationFactor: 0,
-		initialDelay: 100,
-		maxDelay: 1000
+		initialDelay: retryOpts.initialDelay,
+		maxDelay: retryOpts.maxDelay
 	});
-	retry.failAfter(10);
+	retry.failAfter(retryOpts.failAfter);
 	retry.success = function() {
 		retry.reset();
 		retry.emit("success");
 	};
 	retry.run = function(callback) {
+		batchPosition = pendingPosition;
 		let fail = (err) => {
 			retry.removeListener('success', success);
 			callback(err || 'failed');
@@ -553,11 +699,16 @@ function toDynamoDB(table, opts) {
 		let success = () => {
 			retry.removeListener('fail', fail);
 			reset();
+			if (batchPosition && typeof opts.onCommit === "function") {
+				opts.onCommit(batchPosition);
+			}
 			callback();
 		};
 		retry.once('fail', fail).once('success', success);
 
 		retry.fail = function(err) {
+			retry.removeListener('success', success);
+			retry.removeListener('fail', fail);
 			retry.reset();
 			callback(err);
 		};
@@ -576,9 +727,12 @@ function toDynamoDB(table, opts) {
 				let wrapper = {
 					PutRequest: {
 						Item: r
-					}
+					},
+					// what goes back in the buffer on a retry: the record before any mergeDb merge, so a retried
+					// batch does not apply the stored record twice
+					original: r
 				};
-				if (opts.merge && opts.hash) {
+				if (mergeDb && opts.hash) {
 					lookup[key(r)] = wrapper;
 					keys.push({
 						[opts.hash]: r[opts.hash],
@@ -587,7 +741,7 @@ function toDynamoDB(table, opts) {
 				}
 				return wrapper;
 			});
-			let getExisting = opts.merge ? ((done) => {
+			let getExisting = mergeDb ? ((done) => {
 				leo.aws.dynamodb.batchGetTable(table, keys, {}, done);
 			}) : done => done(null, []);
 
@@ -595,122 +749,98 @@ function toDynamoDB(table, opts) {
 			for (let ndx = 0; ndx < all.length; ndx += 25) {
 				let myRecords = all.slice(ndx, ndx + 25);
 				tasks.push(async function() {
-					let retry = {
-						backoff: (err) => {
-							return {
-								backoff: err || "error",
-								records: myRecords
-							};
-						},
-						fail: (err) => {
-							return {
-								fail: err || "error",
-								records: myRecords
-							};
-						},
-						success: () => {
-							return {
-								success: true,
-								//records: myRecords
-							};
-						}
-					};
-					
-					// gather all the records that are to be stored in S3 (aka, anything with a '_s3' AND '_s3.origPayload')
-					const s3Updates = myRecords.map(r => {
-						if (r.PutRequest.Item._s3 && r.PutRequest.Item._s3.origPayload) {
-							return r;
-						}
-						return null;
-					}).filter(r => !!r);
-
 					try {
+						const items = myRecords.map(r => storedForm(r.PutRequest.Item));
+
+						// anything with a '_s3' AND '_s3.origPayload' is uploaded to S3 before its pointer is written
+						const s3Updates = items.filter(item => item._s3 && item._s3.origPayload);
 						if (s3Updates.length > 0) {
 							logger.info(`writing ${s3Updates.length} records to S3`);
-						}
-						await new Promise((resolve, reject) => {
-							async.parallelLimit(s3Updates.map((r) => {
-								return function(done) {
-									uploadToS3(r).then(() => {
-										logger.info(`in done function, wrote ${JSON.stringify(r.PutRequest.Item._s3)} to S3`);
-										done();
-									}).catch((e) => {
-										done(e);
-									});
-								};
-							}), 10, (err, results) => {
-								if (err) {
-									reject(err);
-								} else {
-									resolve(results);
-								}
+							await new Promise((resolve, reject) => {
+								async.parallelLimit(s3Updates.map((item) => {
+									return function(done) {
+										uploadToS3(item).then(() => done()).catch(done);
+									};
+								}), 10, (err) => err ? reject(err) : resolve());
 							});
+							logger.info(`finished writing ${s3Updates.length} records to S3`);
+						}
+
+						const data = await leo.aws.dynamodb.docClient.batchWrite({
+							RequestItems: {
+								[table]: items.map(item => ({
+									PutRequest: {
+										Item: item
+									}
+								}))
+							},
+							"ReturnConsumedCapacity": 'TOTAL'
 						});
-
-						if (s3Updates.length > 0) {
-							logger.info(`finished writing ${s3Updates.length} records to DynamoDB`);
+						const unprocessed = data && data.UnprocessedItems && data.UnprocessedItems[table];
+						if (unprocessed && unprocessed.length > 0) {
+							// retry only the records DynamoDB did not take, as their original (whole) records
+							const byKey = new Map(myRecords.map(r => [key(r.PutRequest.Item), r]));
+							const left = unprocessed.map(u => byKey.get(key(u.PutRequest.Item))).filter(r => !!r);
+							logger.info(`${unprocessed.length} of ${myRecords.length} records unprocessed; backing off`);
+							return {
+								backoff: "unprocessed items",
+								records: left.length > 0 ? left : myRecords
+							};
 						}
-
-						const data = await leo.aws.dynamodb.docClient.batchWrite(
-							{
-								RequestItems: {
-									[table]: myRecords
-								},
-								"ReturnConsumedCapacity": 'TOTAL'
-							}
-						);
-						if (table in data.UnprocessedItems && Object.keys(data.UnprocessedItems[table]).length !== 0) {
-							myRecords = data.UnprocessedItems[table];
-							return retry.backoff();
-						} else {
-							logger.info(table, "saved");
-							return retry.success();
-						}
+						logger.info(table, "saved");
+						return {
+							success: true
+						};
 					} catch (err) {
-						logger.info(`All ${myRecords.length} records failed! Retryable: ${err.retryable}`, err);
-						logger.error(JSON.stringify(myRecords));
-						if (err.retryable) {
-							return retry.backoff(err);
-						} else {
-							return retry.fail(err);
-						}
-
+						const retryable = isRetryableError(err);
+						logger.info(`All ${myRecords.length} records failed! Retryable: ${retryable}`, err);
+						logger.error("Failed keys:", JSON.stringify(myRecords.map(r => key(r.PutRequest.Item))));
+						return retryable ? {
+							backoff: err,
+							records: myRecords
+						} : {
+							fail: err,
+							records: myRecords
+						};
 					}
 				});
 			}
 			getExisting((err, existing) => {
 				if (err) {
-					return retry.fail(err);
+					return isRetryableError(err) ? retry.backoff(err) : retry.fail(err);
 				}
-				existing.map(e => {
+				Promise.all((existing || []).map(async e => {
 					let newObj = lookup[key(e)];
-					newObj.PutRequest.Item = merge(e, newObj.PutRequest.Item);
-				});
-				console.log(`tasks.length = ${tasks && tasks.length || 0}`);
-				async.parallelLimit(tasks, opts.maxAsyncTasks || 10, (err, results) => {
-					if (err) {
-						retry.fail(err);
-					} else {
-						let fail = false;
-						let backoff = false;
-						reset();
-						results.map(r => {
-							fail = fail || r.fail;
-							backoff = backoff || r.backoff;
-							if (!r.success) {
-								r.records.map(m => records.push(m.PutRequest.Item));
-							}
-						});
-
-						if (fail) {
-							retry.fail(fail);
-						} else if (backoff) {
-							retry.backoff(backoff);
-						} else {
-							retry.success();
-						}
+					if (newObj) {
+						const stored = await decodeStored(e);
+						newObj.PutRequest.Item = carrySourcePosition(mergeFn(stored, newObj.PutRequest.Item), newObj.PutRequest.Item);
 					}
-				});
+				})).then(() => {
+					async.parallelLimit(tasks, opts.maxAsyncTasks || 10, (err, results) => {
+						if (err) {
+							retry.fail(err);
+						} else {
+							let fail = false;
+							let backoff = false;
+							reset();
+							results.map(r => {
+								fail = fail || r.fail;
+								backoff = backoff || r.backoff;
+								if (!r.success) {
+									r.records.map(m => records.push(m.original || m.PutRequest.Item));
+								}
+							});
+
+							if (fail) {
+								retry.fail(fail);
+							} else if (backoff) {
+								retry.backoff(backoff);
+							} else {
+								retry.success();
+							}
+						}
+					});
+				}).catch(err => retry.fail(err));
 			});
 		}
 	});
@@ -723,8 +853,10 @@ function toDynamoDB(table, opts) {
 		buffer: opts.buffer,
 		debug: opts.debug
 	}, function(obj, done) {
-		size += obj.gzipSize;
 		records.push(obj);
+		if (obj && obj[SOURCE_POSITION]) {
+			pendingPosition = obj[SOURCE_POSITION];
+		}
 
 		done(null, {
 			size: obj.gzipSize,
@@ -736,8 +868,8 @@ function toDynamoDB(table, opts) {
 	});
 }
 
-async function uploadToS3(record) {
-	let s3Object = record.PutRequest.Item._s3;
+async function uploadToS3(item) {
+	let s3Object = item._s3;
 	try {
 		await new Promise((resolve, reject) => {
 			logger.info(`writing ${s3Object.bucket}/${s3Object.key} to S3`);

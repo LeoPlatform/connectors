@@ -1,6 +1,6 @@
 {
 	"name": "leo-connector-entity-table",
-	"version": "4.0.5",
+	"version": "4.0.6",
 	"description": "A Leo entity table connector",
 	"repository": {
 		"type": "git",

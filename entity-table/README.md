@@ -81,6 +81,36 @@ Example package.json:
 }
 ```
 
+### Loading options (4.0.6+)
+
+These go in the last argument to `loadFromQueue` (or `load`).
+
+* **`merge`**: `false` (the default) writes each record as it is; the last record for a key in a batch wins.
+  `true` deep-merges records of the same key with lodash. A function `(existing, incoming) => merged` replaces
+  lodash: it is called for records of the same key in one batch, oldest first, and its return value is stored.
+* **`mergeDb`**: with `merge` set, the stored record is read back (decompressed or fetched from S3) and merged
+  into the incoming one before it is written. Defaults to `true`; pass `false` to merge only within a batch, with
+  no read.
+* **`retry`**: `{ initialDelay, maxDelay, failAfter }` for a batch that DynamoDB throttles or partly rejects.
+  Defaults: `{ initialDelay: 100, maxDelay: 5000, failAfter: 20 }`, a fibonacci backoff of about a minute. Throttles
+  and transient errors are recognised for both AWS SDK v2 and v3 (`isRetryableError` is exported).
+
+Records are compressed when their JSON is larger than 5,000 bytes and moved to S3 when still larger than DynamoDB's
+item limit. Both happen when the batch is written, after any merge.
+
+If a run fails, `loadFromQueue` checkpoints the last event whose batch was fully written, so the next run starts
+there instead of re-writing the whole run. A successful run checkpoints the last event read, as before.
+
+`capabilities` lists what the installed version supports (`mergeFunction`, `mergeDb`, `retriesThrottles`,
+`checkpointsOnFailure`), for a caller that must not run on an older connector:
+
+```javascript
+const entityTable = require('leo-connector-entity-table');
+if (!entityTable.capabilities || !entityTable.capabilities.mergeFunction) {
+    throw new Error('leo-connector-entity-table 4.0.6 or later is required');
+}
+```
+
 ## Step 2: Write entity changes to a queue
 If you already have a entity table processor bot setup, you can skip this step.
 For this step, you'll need to have 1 entity change processor that contains a single line:
