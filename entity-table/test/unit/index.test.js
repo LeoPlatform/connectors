@@ -223,6 +223,24 @@ describe("leo-connector-entity-table", function() {
 			expect(whole.blob).to.equal(storedBefore.blob);
 		});
 
+		it("with mergeDb, a retried batch merges the stored record in once, even when the merge edits its input", async function() {
+			batchWrite.onCall(0).rejects(throttle());
+			batchWrite.resolves({ UnprocessedItems: {} });
+			sandbox.stub(leo.aws.dynamodb, "batchGetTable").callsFake((table, keys, opts, done) => {
+				done(null, [record(9, { change_reasons: ["create"] })]);
+			});
+			// edits and returns the incoming record, as order's merge does
+			const mergeFn = (existing, incoming) => {
+				incoming.change_reasons = existing.change_reasons.concat(incoming.change_reasons);
+				return incoming;
+			};
+
+			await load([record(9, { change_reasons: ["ship"] })], { merge: mergeFn });
+
+			expect(batchWrite.callCount).to.equal(2);
+			expect(writtenItems(batchWrite, 1)[0].change_reasons).to.deep.equal(["create", "ship"]);
+		});
+
 		it("reports an error thrown by the transform instead of crashing", async function() {
 			const err = await new Promise((resolve) => {
 				ls.pipe(
@@ -308,6 +326,68 @@ describe("leo-connector-entity-table", function() {
 
 			expect(checkpoint.callCount).to.equal(1);
 			expect(checkpoint.getCall(0).args[2]).to.include({ eid: evts[1].eid, units: 2 });
+		});
+
+		describe("inside a Lambda", function() {
+			let registryBefore;
+			let msLeft;
+
+			beforeEach(function() {
+				registryBefore = leo.configuration.registry;
+				msLeft = 60000;
+				// where the leo cron wrapper puts the Lambda context
+				leo.configuration.registry = { context: { getRemainingTimeInMillis: () => msLeft } };
+			});
+
+			afterEach(function() {
+				leo.configuration.registry = registryBefore;
+			});
+
+			it("stops retrying when the Lambda is about to time out, and checkpoints what was written", async function() {
+				batchWrite.onCall(0).resolves({ UnprocessedItems: {} });
+				batchWrite.callsFake(async () => {
+					// the second batch is throttled, and by now the Lambda has 5 s left: less than the 10 s margin
+					msLeft = 5000;
+					throw throttle();
+				});
+				const evts = events(4);
+
+				const err = await run(evts).then(() => null, e => e);
+
+				expect(err).to.have.property("name", "ProvisionedThroughputExceededException");
+				// no retry was started (the budget alone would allow FAST_RETRY.failAfter attempts)
+				expect(batchWrite.callCount).to.equal(2);
+				expect(checkpoint.callCount).to.equal(1);
+				expect(checkpoint.getCall(0).args[2]).to.include({ eid: evts[1].eid, units: 2 });
+			});
+
+			it("does not start a batch it has no time to write", async function() {
+				batchWrite.onCall(0).callsFake(async () => {
+					msLeft = 5000;
+					return { UnprocessedItems: {} };
+				});
+				batchWrite.resolves({ UnprocessedItems: {} });
+				const evts = events(4);
+
+				const err = await run(evts).then(() => null, e => e);
+
+				expect(err).to.be.an("error");
+				expect(err.message).to.match(/Not enough time left/);
+				expect(batchWrite.callCount).to.equal(1);
+				expect(checkpoint.getCall(0).args[2]).to.include({ eid: evts[1].eid, units: 2 });
+			});
+
+			it("retries as usual while there is time", async function() {
+				batchWrite.onCall(1).rejects(throttle());
+				batchWrite.resolves({ UnprocessedItems: {} });
+				const evts = events(4);
+
+				await run(evts);
+
+				expect(batchWrite.callCount).to.equal(3);
+				const reads = checkpoint.getCalls().filter(c => c.args[1] === "test-queue");
+				expect(reads[0].args[2]).to.include({ eid: evts[3].eid, units: 4 });
+			});
 		});
 
 		it("rides out a throttle without failing the run", async function() {

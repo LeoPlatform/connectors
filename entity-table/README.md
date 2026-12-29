@@ -91,9 +91,11 @@ These go in the last argument to `loadFromQueue` (or `load`).
 * **`mergeDb`**: with `merge` set, the stored record is read back (decompressed or fetched from S3) and merged
   into the incoming one before it is written. Defaults to `true`; pass `false` to merge only within a batch, with
   no read.
-* **`retry`**: `{ initialDelay, maxDelay, failAfter }` for a batch that DynamoDB throttles or partly rejects.
-  Defaults: `{ initialDelay: 100, maxDelay: 5000, failAfter: 20 }`, a fibonacci backoff of about a minute. Throttles
-  and transient errors are recognised for both AWS SDK v2 and v3 (`isRetryableError` is exported).
+* **`retry`**: `{ initialDelay, maxDelay, failAfter, timeMargin }` for a batch that DynamoDB throttles or partly
+  rejects. Defaults: `{ initialDelay: 100, maxDelay: 5000, failAfter: 20, timeMargin: 10000 }`, a fibonacci backoff
+  of about a minute. Throttles and transient errors are recognised for both AWS SDK v2 and v3 (`isRetryableError` is
+  exported). Inside a Lambda run by the leo cron wrapper, a wait starts only if the invocation has that wait plus
+  `timeMargin` left; otherwise the run stops with the error, and the progress it made is checkpointed.
 
 Records are compressed when their JSON is larger than 5,000 bytes and moved to S3 when still larger than DynamoDB's
 item limit. Both happen when the batch is written, after any merge.

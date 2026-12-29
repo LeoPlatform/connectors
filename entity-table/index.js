@@ -1,3 +1,4 @@
+/* global structuredClone */
 const leoaws = require('leo-aws');
 let leo = require("leo-sdk");
 const { ParserName } = require("leo-sdk/lib/stream/helper/parser-util");
@@ -20,12 +21,22 @@ const DYNAMODB_MAX_SIZE = 400000;
 const SOURCE_POSITION = Symbol("leo-connector-entity-table.sourcePosition");
 
 // Retry budget for one buffered batch: fibonacci backoff from initialDelay up to maxDelay, giving up after
-// failAfter attempts (the first attempt counts). The defaults retry for about a minute.
+// failAfter attempts (the first attempt counts). The defaults retry for about a minute. A wait never starts
+// unless the Lambda has that wait plus timeMargin left, so a retry cannot run into the Lambda's timeout.
 const DEFAULT_RETRY = {
 	initialDelay: 100,
 	maxDelay: 5000,
-	failAfter: 20
+	failAfter: 20,
+	timeMargin: 10000
 };
+
+// Milliseconds left in this Lambda invocation, or Infinity outside one. The leo cron wrapper puts the Lambda
+// context in the registry.
+function remainingTime() {
+	const registry = leo.configuration && leo.configuration.registry;
+	const context = registry && registry.context;
+	return context && typeof context.getRemainingTimeInMillis === "function" ? context.getRemainingTimeInMillis() : Infinity;
+}
 
 // AWS SDK v2 marked retryable errors with `err.retryable`. SDK v3 does not set that field, so errors are also
 // classified by name and HTTP status, the way the SDK's own retry strategy does.
@@ -714,6 +725,17 @@ function toDynamoDB(table, opts) {
 		};
 		retry.backoff();
 	};
+	// Before every wait (the first of a batch and each retry), check that the Lambda has the wait plus a margin
+	// left. If not, stop now with the error being retried: a run that fails is checkpointed up to its last written
+	// batch, while a Lambda that times out mid-retry keeps nothing.
+	retry.on('backoff', function(number, delay, err) {
+		const left = remainingTime();
+		if (left < delay + retryOpts.timeMargin) {
+			logger.info(`Stopping: ${left} ms left in the Lambda, not enough for a ${delay} ms wait and a ${retryOpts.timeMargin} ms margin`);
+			const reason = err instanceof Error ? err : new Error(`Not enough time left in the Lambda to write the batch${err ? ` (${err})` : ""}`);
+			retry.fail(reason);
+		}
+	});
 	retry.on('ready', function(number, delay) {
 		if (records.length === 0) {
 			retry.success();
@@ -813,7 +835,10 @@ function toDynamoDB(table, opts) {
 					let newObj = lookup[key(e)];
 					if (newObj) {
 						const stored = await decodeStored(e);
-						newObj.PutRequest.Item = carrySourcePosition(mergeFn(stored, newObj.PutRequest.Item), newObj.PutRequest.Item);
+						// merge into a copy, so a merge function that edits and returns the incoming record leaves the
+						// original untouched for a retry (which would otherwise merge the stored record in twice)
+						const incoming = newObj.PutRequest.Item;
+						newObj.PutRequest.Item = carrySourcePosition(mergeFn(stored, structuredClone(incoming)), incoming);
 					}
 				})).then(() => {
 					async.parallelLimit(tasks, opts.maxAsyncTasks || 10, (err, results) => {
